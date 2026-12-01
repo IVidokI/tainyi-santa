@@ -1,17 +1,25 @@
 // Таємний Санта ПСХ — бекенд (Google Apps Script, прив'язаний до Google-таблиці).
 //
+// Дві стадії (визначаються наявністю аркуша «Пари»):
+//   1) Реєстрація — людина сканує QR, обирає себе й підтверджує участь.
+//   2) Гра — адміністратор закриває реєстрацію (кнопка на ?admin=1 або startGame()),
+//      пари розподіляються ЛИШЕ між тими, хто підтвердив участь.
+//
 // Аркуші:
-//   «Учасники» — колонка A: ПІБ (з рядка 2, рядок 1 — заголовок). Джерело правди про учасників.
-//   «Пари»     — створюється автоматично при першому зверненні (див. ensurePairs_):
+//   «Учасники» — колонка A: ПІБ (з рядка 2, рядок 1 — заголовок). Кого запрошено.
+//   «Участь»   — створюється автоматично: A ПІБ | B Підтверджено | C Ключ пристрою
+//   «Пари»     — створюється при старті гри:
 //                A Санта | B Кому дарує | C Токен | D–H Факти 1–5 | I Спроби | J Статус | K Здогадки | L Оновлено | M Номер | N Ключ пристрою | O Вхід
 //
-// Розподіл — один випадковий цикл по всіх учасниках (A→B→C→…→A): ніхто не витягне себе,
+// Розподіл — один випадковий цикл (A→B→C→…→A): ніхто не витягне себе,
 // кожен має рівно одного Санту і дарує рівно одній людині.
 //
 // Усі запити — POST з JSON у тілі (Content-Type: text/plain, щоб не було CORS preflight).
 
 var SHEET_PEOPLE_ = 'Учасники';
+var SHEET_JOIN_ = 'Участь';
 var SHEET_PAIRS_ = 'Пари';
+var MIN_PEOPLE_ = 3;
 var MAX_ATTEMPTS_ = 3;
 var FACT_MAX_LEN_ = 300;
 var COL_ = { GIVER: 0, RECIPIENT: 1, TOKEN: 2, FACTS: 3, ATTEMPTS: 8, STATUS: 9, GUESSES: 10, UPDATED: 11, NUM: 12, KEY: 13, LOGINAT: 14 };
@@ -22,14 +30,17 @@ function doPost(e) {
   try {
     var data = JSON.parse(e.postData.contents);
     switch (data.action) {
-      case 'list':      return out_({ status: 'ok', names: listNames_() });
-      case 'login':     return out_(login_(data));
-      case 'saveFacts': return out_(saveFacts_(data));
-      case 'open':      return out_(open_(data));
-      case 'guess':     return out_(guess_(data));
-      case 'release':   return out_(release_(data));
-      case 'adminLabels': return out_(adminLabels_(data));
-      default:          return out_({ status: 'error', message: 'Невідома дія' });
+      case 'list':       return out_(list_());
+      case 'join':       return out_(join_(data));
+      case 'joinStatus': return out_(joinStatus_(data));
+      case 'leave':      return out_(leave_(data));
+      case 'login':      return out_(login_(data));
+      case 'saveFacts':  return out_(saveFacts_(data));
+      case 'open':       return out_(open_(data));
+      case 'guess':      return out_(guess_(data));
+      case 'admin':      return out_(admin_(data));
+      case 'adminStart': return out_(adminStart_(data));
+      default:           return out_({ status: 'error', message: 'Невідома дія' });
     }
   } catch (err) {
     return out_({ status: 'error', message: String(err && err.message || err) });
@@ -52,15 +63,23 @@ function norm_(s) {
   return String(s || '').replace(/[ʼ’`']/g, "'").replace(/ё/gi, 'е').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
+function sortNames_(names) {
+  return names.sort(function (a, b) { return a.localeCompare(b, 'uk'); });
+}
+
+function sheet_(name) {
+  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+}
+
 function listNames_() {
-  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_PEOPLE_);
+  var sh = sheet_(SHEET_PEOPLE_);
   if (!sh) throw new Error('Немає аркуша «' + SHEET_PEOPLE_ + '»');
   var seen = {}, names = [];
   sh.getDataRange().getValues().slice(1).forEach(function (r) {
     var n = String(r[0] || '').replace(/\s+/g, ' ').trim();
     if (n && !seen[norm_(n)]) { seen[norm_(n)] = true; names.push(n); }
   });
-  return names.sort(function (a, b) { return a.localeCompare(b, 'uk'); });
+  return sortNames_(names);
 }
 
 function shuffle_(arr) {
@@ -77,62 +96,129 @@ function newToken_() {
   return t;
 }
 
-// Створює аркуш «Пари» один раз. Якщо аркуш уже є — нічого не змінює
-// (щоб перезавантаження/повторний вхід не міняло розподіл).
-function ensurePairs_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName(SHEET_PAIRS_);
-  if (sh) return sh;
-  var names = listNames_();
-  if (names.length < 3) throw new Error('Потрібно щонайменше 3 учасники в аркуші «' + SHEET_PEOPLE_ + '»');
-  shuffle_(names);
-  sh = ss.insertSheet(SHEET_PAIRS_);
+// ---------- стадія 1: реєстрація ----------
+
+// Рядок підтвердження участі для ПІБ: {sh, row, idx} або null.
+function findJoin_(name) {
+  var sh = sheet_(SHEET_JOIN_);
+  if (!sh) return null;
+  var rows = sh.getDataRange().getValues();
+  var key = norm_(name);
+  for (var i = 1; i < rows.length; i++) if (norm_(rows[i][0]) === key) return { sh: sh, row: rows[i], idx: i };
+  return null;
+}
+
+// Хто підтвердив участь і досі є в «Учасниках»: [{name, at, key}].
+function confirmed_() {
+  var res = [];
+  var sh = sheet_(SHEET_JOIN_);
+  if (!sh) return res;
+  var byNorm = {};
+  listNames_().forEach(function (n) { byNorm[norm_(n)] = n; });
+  sh.getDataRange().getValues().slice(1).forEach(function (r) {
+    var k = norm_(r[0]);
+    if (byNorm[k]) { res.push({ name: byNorm[k], at: r[1], key: String(r[2] || '') }); delete byNorm[k]; }
+  });
+  return res;
+}
+
+function list_() {
+  var pairs = sheet_(SHEET_PAIRS_);
+  if (pairs) {
+    var givers = pairs.getDataRange().getValues().slice(1).map(function (r) { return String(r[COL_.GIVER]); });
+    return { status: 'ok', phase: 'game', names: sortNames_(givers) };
+  }
+  return { status: 'ok', phase: 'join', names: listNames_(), confirmed: confirmed_().length };
+}
+
+var STARTED_ = { status: 'error', code: 'started', message: 'Реєстрацію вже закрито. Оновіть сторінку.' };
+
+// Підтвердження участі. Ім'я закріплюється за пристроєм (ключ у localStorage).
+function join_(d) {
+  if (sheet_(SHEET_PAIRS_)) return STARTED_;
+  var name = listNames_().filter(function (n) { return norm_(n) === norm_(d.name); })[0];
+  if (!name) return { status: 'error', message: 'Не знайшли такого ПІБ у списку. Оберіть себе зі списку.' };
+  var f = findJoin_(name);
+  var key = f ? String(f.row[2] || '') : '';
+  if (key) {
+    if (String(d.key || '') !== key) return { status: 'error', code: 'claimed', message: 'Участь під цим ім\'ям уже підтверджена з іншого пристрою. Якщо це ви — зверніться до адміністратора.' };
+    return { status: 'ok', name: name, key: key };
+  }
+  key = newToken_() + newToken_();
+  if (f) {
+    f.sh.getRange(f.idx + 1, 3).setValue(key);
+  } else {
+    var sh = sheet_(SHEET_JOIN_);
+    if (!sh) {
+      sh = SpreadsheetApp.getActiveSpreadsheet().insertSheet(SHEET_JOIN_);
+      sh.appendRow(['ПІБ', 'Підтверджено', 'Ключ пристрою']);
+    }
+    sh.appendRow([name, new Date(), key]);
+  }
+  return { status: 'ok', name: name, key: key };
+}
+
+function joinStatus_(d) {
+  var f = findJoin_(d.name);
+  return { status: 'ok', confirmed: !!(f && f.row[2] && String(f.row[2]) === String(d.key || '')) };
+}
+
+function leave_(d) {
+  if (sheet_(SHEET_PAIRS_)) return STARTED_;
+  var f = findJoin_(d.name);
+  if (!f || !f.row[2] || String(f.row[2]) !== String(d.key || '')) return { status: 'error', message: 'Скасувати участь можна лише з того пристрою, з якого її підтверджено.' };
+  f.sh.deleteRow(f.idx + 1);
+  return { status: 'ok' };
+}
+
+// ---------- старт гри ----------
+
+// Створює аркуш «Пари» один раз — із тих, хто підтвердив участь.
+function start_() {
+  if (sheet_(SHEET_PAIRS_)) return { status: 'error', message: 'Гра вже почалась — пари розподілені.' };
+  var people = shuffle_(confirmed_());
+  if (people.length < MIN_PEOPLE_) return { status: 'error', message: 'Потрібно щонайменше ' + MIN_PEOPLE_ + ' підтверджені учасники (зараз ' + people.length + ').' };
   var rows = [['Санта', 'Кому дарує', 'Токен', 'Факт 1', 'Факт 2', 'Факт 3', 'Підказка 1', 'Підказка 2', 'Спроби', 'Статус', 'Здогадки', 'Оновлено', 'Номер', 'Ключ пристрою', 'Вхід']];
   var used = {};
   // Номер подарунка — окрема випадкова перестановка 1..N (не пов'язана з ланцюжком розподілу)
-  var nums = shuffle_(names.map(function (_, k) { return k + 1; }));
-  for (var i = 0; i < names.length; i++) {
+  var nums = shuffle_(people.map(function (_, k) { return k + 1; }));
+  for (var i = 0; i < people.length; i++) {
     var tok; do { tok = newToken_(); } while (used[tok]); used[tok] = true;
-    rows.push([names[i], names[(i + 1) % names.length], tok, '', '', '', '', '', 0, 'чекає', '', '', nums[i], '', '']);
+    rows.push([people[i].name, people[(i + 1) % people.length].name, tok, '', '', '', '', '', 0, 'чекає', '', '', nums[i], people[i].key, people[i].at]);
   }
+  var sh = SpreadsheetApp.getActiveSpreadsheet().insertSheet(SHEET_PAIRS_);
   sh.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
-  return sh;
+  return { status: 'ok', count: people.length };
 }
 
-// Повертає {sh, rows (усі значення), idx (0-based індекс у rows)} для Санти з таким ПІБ.
-function findByGiver_(name) {
-  var sh = ensurePairs_();
-  var rows = sh.getDataRange().getValues();
-  var key = norm_(name);
-  for (var i = 1; i < rows.length; i++) if (norm_(rows[i][COL_.GIVER]) === key) return { sh: sh, rows: rows, idx: i };
-  return null;
-}
+// ---------- стадія 2: гра ----------
 
-function findByToken_(token) {
-  var sh = ensurePairs_();
+// Повертає {sh, rows (усі значення), idx (0-based індекс у rows)} для рядка, де колонка col дорівнює value.
+function findPair_(col, value, normalize) {
+  var sh = sheet_(SHEET_PAIRS_);
+  if (!sh || !value) return null;
   var rows = sh.getDataRange().getValues();
-  var t = String(token || '');
-  if (!t) return null;
-  for (var i = 1; i < rows.length; i++) if (String(rows[i][COL_.TOKEN]) === t) return { sh: sh, rows: rows, idx: i };
+  var key = normalize(value);
+  for (var i = 1; i < rows.length; i++) if (normalize(rows[i][col]) === key) return { sh: sh, rows: rows, idx: i };
   return null;
 }
+function findByGiver_(name) { return findPair_(COL_.GIVER, name, norm_); }
+function findByToken_(token) { return findPair_(COL_.TOKEN, token, String); }
 
 function factsOf_(row) {
   return [0, 1, 2, 3, 4].map(function (k) { return String(row[COL_.FACTS + k] || ''); });
 }
 
-// ---------- дії ----------
-
-// Санта вводить своє ПІБ → дізнається, кому дарує (повторний вхід показує того ж).
+// Санта входить під своїм ПІБ → дізнається, кому дарує (повторний вхід показує того ж).
 function login_(d) {
   var f = findByGiver_(d.name);
-  if (!f) return { status: 'error', message: 'Не знайшли такого ПІБ у списку учасників. Оберіть себе зі списку.' };
+  if (!f) return { status: 'error', message: 'Вас немає серед учасників гри. Зверніться до адміністратора.' };
   var row = f.rows[f.idx];
-  // Ім'я закріплюється за першим пристроєм, що його обрав (ключ у localStorage). Інші пристрої не пускаємо.
-  // Звільнити ім'я: очистити клітинку «Ключ пристрою» в аркуші «Пари».
+  // Пускаємо лише пристрій, з якого підтверджено участь.
+  // Звільнити ім'я (інший телефон): очистити клітинку «Ключ пристрою» в аркуші «Пари».
   var key = String(row[COL_.KEY] || '');
   if (key) {
-    if (String(d.key || '') !== key) return { status: 'error', code: 'claimed', message: 'Це ім\'я вже обране на іншому пристрої. Якщо це ви — зверніться до адміністратора.' };
+    if (String(d.key || '') !== key) return { status: 'error', code: 'claimed', message: 'Увійти під цим ім\'ям можна лише з пристрою, з якого підтверджено участь. Якщо це ви — зверніться до адміністратора.' };
   } else {
     key = newToken_() + newToken_();
     f.sh.getRange(f.idx + 1, COL_.KEY + 1).setValue(key);
@@ -149,18 +235,6 @@ function login_(d) {
     locked: Number(row[COL_.ATTEMPTS]) > 0,
     state: String(row[COL_.STATUS])
   };
-}
-
-// «Це не я»: Санта помилково обрав чуже ім'я → звільняємо його (лише з тим самим ключем і поки факти не писались).
-function release_(d) {
-  var f = findByGiver_(d.name);
-  if (!f) return { status: 'error', message: 'Учасника не знайдено' };
-  var row = f.rows[f.idx];
-  if (row[COL_.KEY] && String(d.key || '') === String(row[COL_.KEY]) && !row[COL_.FACTS]) {
-    f.sh.getRange(f.idx + 1, COL_.KEY + 1).setValue('');
-    f.sh.getRange(f.idx + 1, COL_.LOGINAT + 1).setValue('');
-  }
-  return { status: 'ok' };
 }
 
 function saveFacts_(d) {
@@ -228,24 +302,56 @@ function guess_(d) {
   return v;
 }
 
-// Етикетки для адміністратора: номер, кому дарує, токен QR. Потрібен ключ ADMIN_KEY
-// (Apps Script → Project Settings → Script properties). Без ключа в налаштуваннях доступ вимкнено.
-function adminLabels_(d) {
+// ---------- сторінка адміністратора (?admin=1) ----------
+
+// Потрібен ключ ADMIN_KEY (Apps Script → Project Settings → Script properties).
+// Без ключа в налаштуваннях доступ вимкнено.
+function isAdmin_(d) {
   var key = PropertiesService.getScriptProperties().getProperty('ADMIN_KEY');
-  if (!key || String(d.key || '') !== key) return { status: 'error', message: 'Невірний ключ' };
-  var rows = ensurePairs_().getDataRange().getValues().slice(1);
-  var items = rows.map(function (r) {
-    return { num: Number(r[COL_.NUM]), giver: r[COL_.GIVER], recipient: r[COL_.RECIPIENT], token: r[COL_.TOKEN], hasFacts: !!r[COL_.FACTS], claimed: !!r[COL_.KEY], state: String(r[COL_.STATUS]) };
+  return !!key && String(d.key || '') === key;
+}
+
+// Реєстрація: хто підтвердив і хто ні. Гра: етикетки (номер, кому дарує, токен QR).
+function admin_(d) {
+  if (!isAdmin_(d)) return { status: 'error', message: 'Невірний ключ' };
+  var pairs = sheet_(SHEET_PAIRS_);
+  if (!pairs) {
+    var yes = sortNames_(confirmed_().map(function (p) { return p.name; }));
+    var no = listNames_().filter(function (n) { return yes.indexOf(n) === -1; });
+    return { status: 'ok', phase: 'join', confirmed: yes, pending: no };
+  }
+  var items = pairs.getDataRange().getValues().slice(1).map(function (r) {
+    return { num: Number(r[COL_.NUM]), giver: r[COL_.GIVER], recipient: r[COL_.RECIPIENT], token: r[COL_.TOKEN], hasFacts: !!r[COL_.FACTS], state: String(r[COL_.STATUS]) };
   }).sort(function (a, b) { return a.num - b.num; });
-  return { status: 'ok', items: items };
+  return { status: 'ok', phase: 'game', items: items };
+}
+
+function adminStart_(d) {
+  if (!isAdmin_(d)) return { status: 'error', message: 'Невірний ключ' };
+  var res = start_();
+  return res.status === 'ok' ? admin_(d) : res;
 }
 
 // ---------- для адміністратора (▶ Run у редакторі) ----------
 
-// Повністю перегенерувати розподіл (видаляє аркуш «Пари» разом із фактами!).
-function resetPairs() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName(SHEET_PAIRS_);
-  if (sh) ss.deleteSheet(sh);
-  ensurePairs_();
+function deleteSheet_(name) {
+  var sh = sheet_(name);
+  if (sh) SpreadsheetApp.getActiveSpreadsheet().deleteSheet(sh);
+}
+
+// Закрити реєстрацію й розподілити пари (те саме, що кнопка на ?admin=1).
+function startGame() {
+  var res = start_();
+  if (res.status !== 'ok') throw new Error(res.message);
+}
+
+// Повернутись до реєстрації: видаляє пари разом із фактами, підтвердження участі лишаються.
+function reopenRegistration() {
+  deleteSheet_(SHEET_PAIRS_);
+}
+
+// Почати все спочатку: видаляє і пари, і підтвердження участі. «Учасники» не чіпає.
+function resetGame() {
+  deleteSheet_(SHEET_PAIRS_);
+  deleteSheet_(SHEET_JOIN_);
 }

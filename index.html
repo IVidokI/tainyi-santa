@@ -142,6 +142,51 @@ function picker(names, onPick) {
   })();
 })();
 
+// ================= РЕЄСТРАЦІЯ: підтвердження участі =================
+function screenJoin(msg) {
+  var chosen = null;
+  var pickedBox = el('div', { class: 'picked hidden' });
+  var go = el('button', { text: '🎄 Підтверджую участь', disabled: 'disabled', onclick: doJoin });
+  var errSlot = el('div');
+  var pk = picker(NAMES, function (n) {
+    chosen = n; pickedBox.textContent = '✓ ' + n; pickedBox.classList.remove('hidden'); go.removeAttribute('disabled');
+  });
+  function doJoin() {
+    go.disabled = true; go.textContent = 'Записуємо…'; errSlot.innerHTML = '';
+    api({ action: 'join', name: chosen, key: store('santa_key_' + chosen) || '' }).then(function (r) {
+      if (r.status !== 'ok') { go.disabled = false; go.textContent = '🎄 Підтверджую участь'; errSlot.appendChild(errBox(r.message)); return; }
+      store('santa_name', r.name); store('santa_key_' + r.name, r.key); screenJoined(r.name, r.key);
+    });
+  }
+  show(el('div', { class: 'card' }, [
+    el('h2', { text: 'Береш участь у Таємному Санті?' }),
+    el('p', { class: 'mute', text: 'Знайди себе у списку й підтверди участь.' }),
+    el('p', { class: 'mute', text: '⚠ Обирай тільки себе. Далі заходити треба з цього самого телефона й браузера.' }),
+    pk, pickedBox, errSlot, go
+  ]));
+  if (msg) errSlot.appendChild(errBox(msg));
+}
+
+function screenJoined(name, key) {
+  var errSlot = el('div');
+  show(el('div', { class: 'card reveal' }, [
+    el('div', { style: 'font-size:48px', text: '✅' }),
+    el('h2', { text: 'Участь підтверджено!' }),
+    el('div', { class: 'big', text: name }),
+    el('p', { text: 'Коли всі зареєструються, відбудеться жеребкування. Тоді відскануй той самий QR-код із цього телефона — і дізнаєшся, кому даруєш.' }),
+    el('button', { text: '🔄 Перевірити, чи почалась гра', onclick: function () { location.reload(); } }),
+    errSlot,
+    el('button', { class: 'ghost', text: 'Скасувати участь', onclick: function () {
+      if (!window.confirm('Скасувати участь?')) return;
+      errSlot.innerHTML = '';
+      api({ action: 'leave', name: name, key: key }).then(function (r) {
+        if (r.status !== 'ok') { errSlot.appendChild(errBox(r.message)); return; }
+        store('santa_name', null); store('santa_key_' + name, null); screenJoin();
+      });
+    } })
+  ]));
+}
+
 // ================= САНТА =================
 function screenName(msg) {
   var chosen = null;
@@ -161,7 +206,7 @@ function screenName(msg) {
   show(el('div', { class: 'card' }, [
     el('h2', { text: 'Привіт! Хто ти?' }),
     el('p', { class: 'mute', text: 'Знайди себе у списку — і дізнаєшся, кому цього року будеш таємним Сантою.' }),
-    el('p', { class: 'mute', text: '⚠ Обирай тільки себе: після входу ім\'я закріплюється за цим телефоном, і зайти знову можна лише з нього.' }),
+    el('p', { class: 'mute', text: '⚠ Увійти можна лише з того телефона, з якого ти підтверджував(ла) участь.' }),
     pk, pickedBox, errSlot, go
   ]));
   if (msg) errSlot.appendChild(errBox(msg));
@@ -182,10 +227,7 @@ function screenReveal(r) {
     el('h2', { text: r.giver.split(' ')[1] ? 'Привіт, ' + r.giver.split(' ')[1] + '!' : 'Привіт!' }),
     el('div', { class: 'mute', text: r.giver }),
     el('p', { class: 'mute', text: 'Переконайся, що поруч ніхто не дивиться на екран.' }),
-    btn,
-    r.facts[0] ? null : el('button', { class: 'ghost', text: 'Це не я', onclick: function () {
-      api({ action: 'release', name: r.giver, key: r.key }).then(function () { store('santa_name', null); store('santa_key_' + r.giver, null); screenName(); });
-    } })
+    btn
   ]));
 }
 
@@ -243,19 +285,51 @@ function screenDone(r) {
   ]));
 }
 
-// ================= АДМІНІСТРАТОР: етикетки для друку =================
+// ================= АДМІНІСТРАТОР: реєстрація та етикетки =================
 function screenAdmin() {
   var key = el('input', { type: 'text', placeholder: 'Ключ адміністратора', autocomplete: 'off' });
   var errSlot = el('div');
-  var go = el('button', { text: 'Показати етикетки', onclick: function () {
+  var go = el('button', { text: 'Увійти', onclick: function () {
     go.disabled = true; errSlot.innerHTML = '';
-    api({ action: 'adminLabels', key: key.value.trim() }).then(function (r) {
+    var k = key.value.trim();
+    api({ action: 'admin', key: k }).then(function (r) {
       go.disabled = false;
       if (r.status !== 'ok') { errSlot.appendChild(errBox(r.message)); return; }
-      renderLabels(r.items);
+      renderAdmin(r, k);
     });
   } });
   show(el('div', { class: 'card' }, [el('h2', { text: 'Адміністратор' }), key, errSlot, go]));
+}
+
+function renderAdmin(r, key) {
+  if (r.phase === 'game') { renderLabels(r.items); return; }
+  var total = r.confirmed.length + r.pending.length;
+  var errSlot = el('div');
+  function names(title, list, open) {
+    var d = el('details', {}, [el('summary', { text: title + ': ' + list.length }), el('p', { class: 'mute', text: list.join('; ') || '—' })]);
+    if (open) d.open = true;
+    return d;
+  }
+  function call(action, btn) {
+    btn.disabled = true; errSlot.innerHTML = '';
+    api({ action: action, key: key }).then(function (x) {
+      btn.disabled = false;
+      if (x.status !== 'ok') { errSlot.appendChild(errBox(x.message)); return; }
+      renderAdmin(x, key);
+    });
+  }
+  var refresh = el('button', { class: 'ghost', text: '🔄 Оновити', onclick: function () { call('admin', refresh); } });
+  var start = el('button', { text: '🎲 Закрити реєстрацію й розподілити пари', onclick: function () {
+    if (window.confirm('Підтвердили участь ' + r.confirmed.length + ' з ' + total + '. Після жеребкування додати людей не можна. Почати гру?')) call('adminStart', start);
+  } });
+  if (r.confirmed.length < 3) start.disabled = true;
+  show(el('div', { class: 'card' }, [
+    el('h2', { text: 'Реєстрація триває' }),
+    el('p', { text: 'Підтвердили участь ' + r.confirmed.length + ' з ' + total + '.' }),
+    names('Підтвердили', r.confirmed, true),
+    names('Ще не підтвердили', r.pending, false),
+    refresh, errSlot, start
+  ]));
 }
 
 function renderLabels(items) {
@@ -336,7 +410,12 @@ function start() {
       screenGuess(token, opened);
     } else {
       var saved = store('santa_name');
-      if (saved && NAMES.indexOf(saved) !== -1) {
+      if (list.phase === 'join') {
+        var savedKey = saved && store('santa_key_' + saved);
+        if (savedKey && NAMES.indexOf(saved) !== -1) {
+          api({ action: 'joinStatus', name: saved, key: savedKey }).then(function (r) { if (r.confirmed) screenJoined(saved, savedKey); else screenJoin(r.status === 'ok' ? null : r.message); });
+        } else screenJoin();
+      } else if (saved && NAMES.indexOf(saved) !== -1) {
         api({ action: 'login', name: saved, key: store('santa_key_' + saved) || '' }).then(function (r) { if (r.status === 'ok') screenReveal(r); else screenName(r.message); });
       } else screenName();
     }
