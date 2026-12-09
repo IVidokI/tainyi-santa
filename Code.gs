@@ -8,6 +8,7 @@
 // Аркуші:
 //   «Учасники» — колонка A: ПІБ (з рядка 2, рядок 1 — заголовок). Кого запрошено.
 //   «Участь»   — створюється автоматично: A ПІБ | B Підтверджено | C Ключ пристрою
+//   «Реєстрація» — зведення для адміністратора: увесь список «Учасників» + хто підтвердив (оновлюється сама)
 //   «Пари»     — створюється при старті гри:
 //                A Санта | B Кому дарує | C Токен | D–H Факти 1–5 | I Спроби | J Статус | K Здогадки | L Оновлено | M Номер | N Ключ пристрою | O Вхід
 //
@@ -19,16 +20,20 @@
 var SHEET_PEOPLE_ = 'Учасники';
 var SHEET_JOIN_ = 'Участь';
 var SHEET_PAIRS_ = 'Пари';
+var SHEET_STATUS_ = 'Реєстрація';
 var MIN_PEOPLE_ = 3;
 var MAX_ATTEMPTS_ = 3;
 var FACT_MAX_LEN_ = 300;
 var COL_ = { GIVER: 0, RECIPIENT: 1, TOKEN: 2, FACTS: 3, ATTEMPTS: 8, STATUS: 9, GUESSES: 10, UPDATED: 11, NUM: 12, KEY: 13, LOGINAT: 14 };
 
+// Дії, що лише читають, не беруть замок — інакше при масовому скануванні QR запити стають у чергу.
+var READ_ONLY_ = { list: 1, joinStatus: 1, open: 1, admin: 1 };
+
 function doPost(e) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var lock = null;
   try {
     var data = JSON.parse(e.postData.contents);
+    if (!READ_ONLY_[data.action]) { lock = LockService.getScriptLock(); lock.waitLock(30000); }
     switch (data.action) {
       case 'list':       return out_(list_());
       case 'join':       return out_(join_(data));
@@ -45,7 +50,7 @@ function doPost(e) {
   } catch (err) {
     return out_({ status: 'error', message: String(err && err.message || err) });
   } finally {
-    lock.releaseLock();
+    if (lock) lock.releaseLock();
   }
 }
 
@@ -71,7 +76,8 @@ function sheet_(name) {
   return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
 }
 
-function listNames_() {
+// Імена з аркуша «Учасники» в тому порядку, як їх записано.
+function rawNames_() {
   var sh = sheet_(SHEET_PEOPLE_);
   if (!sh) throw new Error('Немає аркуша «' + SHEET_PEOPLE_ + '»');
   var seen = {}, names = [];
@@ -79,7 +85,48 @@ function listNames_() {
     var n = String(r[0] || '').replace(/\s+/g, ' ').trim();
     if (n && !seen[norm_(n)]) { seen[norm_(n)] = true; names.push(n); }
   });
-  return sortNames_(names);
+  return names;
+}
+
+function listNames_() {
+  return sortNames_(rawNames_());
+}
+
+// Аркуш «Реєстрація»: увесь список «Учасників» і поруч — чи підтвердив участь (зелений/червоний).
+// Оновлюється сам при кожному підтвердженні/скасуванні; вручну — refreshRegistrationSheet().
+function refreshStatusSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(SHEET_STATUS_), fresh = !sh;
+  if (fresh) sh = ss.insertSheet(SHEET_STATUS_);
+  var at = {};
+  var js = sheet_(SHEET_JOIN_);
+  if (js) js.getDataRange().getValues().slice(1).forEach(function (r) { if (r[0] && r[2]) at[norm_(r[0])] = r[1]; });
+  var rows = rawNames_().map(function (n) {
+    var t = at[norm_(n)];
+    return [n, t ? '✓ підтвердив' : 'ні', t || ''];
+  });
+  var yes = rows.filter(function (r) { return r[1] !== 'ні'; }).length;
+  sh.clear();
+  sh.getRange(1, 1, 1, 3).setValues([['ПІБ', 'Реєстрація', 'Коли підтвердив']]);
+  sh.getRange(1, 1, 1, 3).setFontWeight('bold');
+  sh.getRange(1, 5, 2, 2).setValues([['Підтвердили', yes], ['Не підтвердили', rows.length - yes]]);
+  if (rows.length) {
+    sh.getRange(2, 1, rows.length, 3).setValues(rows);
+    sh.getRange(2, 3, rows.length, 1).setNumberFormat('dd.MM.yyyy HH:mm');
+    sh.getRange(2, 1, rows.length, 3).setBackgrounds(rows.map(function (r) {
+      var c = r[1] === 'ні' ? '#fde8e8' : '#e4f4ea';
+      return [c, c, c];
+    }));
+  }
+  if (fresh) {
+    sh.setFrozenRows(1);
+    sh.setColumnWidth(1, 330); sh.setColumnWidth(2, 130); sh.setColumnWidth(3, 140); sh.setColumnWidth(5, 130);
+  }
+}
+
+// Збій оновлення аркуша зведення не повинен ламати реєстрацію.
+function refreshStatusSafe_() {
+  try { refreshStatusSheet_(); } catch (err) { /* зведення — допоміжне */ }
 }
 
 function shuffle_(arr) {
@@ -155,6 +202,7 @@ function join_(d) {
     }
     sh.appendRow([name, new Date(), key]);
   }
+  refreshStatusSafe_();
   return { status: 'ok', name: name, key: key };
 }
 
@@ -168,6 +216,7 @@ function leave_(d) {
   var f = findJoin_(d.name);
   if (!f || !f.row[2] || String(f.row[2]) !== String(d.key || '')) return { status: 'error', message: 'Скасувати участь можна лише з того пристрою, з якого її підтверджено.' };
   f.sh.deleteRow(f.idx + 1);
+  refreshStatusSafe_();
   return { status: 'ok' };
 }
 
@@ -339,6 +388,12 @@ function deleteSheet_(name) {
   if (sh) SpreadsheetApp.getActiveSpreadsheet().deleteSheet(sh);
 }
 
+// Оновити аркуш «Реєстрація» (список учасників і хто підтвердив). Потрібно запустити один раз,
+// щоб аркуш з'явився, далі він оновлюється сам. Також після ручних правок «Учасників» чи «Участі».
+function refreshRegistrationSheet() {
+  refreshStatusSheet_();
+}
+
 // Закрити реєстрацію й розподілити пари (те саме, що кнопка на ?admin=1).
 function startGame() {
   var res = start_();
@@ -354,4 +409,5 @@ function reopenRegistration() {
 function resetGame() {
   deleteSheet_(SHEET_PAIRS_);
   deleteSheet_(SHEET_JOIN_);
+  refreshStatusSafe_();
 }
