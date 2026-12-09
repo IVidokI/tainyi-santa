@@ -109,6 +109,13 @@ function api(payload) {
     .catch(function () { return { status: 'error', message: 'Немає зв\'язку із сервером. Спробуйте ще раз.' }; });
 }
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} return null; }
+// Усі ключі пристрою з цього браузера (ключ зберігається під ПІБ, яким людина реєструвалась;
+// якщо ім'я потім змінили в таблиці — сервер усе одно впізнає ключ).
+function allKeys() {
+  var res = [];
+  try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('santa_key_') === 0) res.push(localStorage.getItem(k)); } } catch (e) {}
+  return res;
+}
 function errBox(msg) { return el('div', { class: 'err', text: msg }); }
 function norm(s) { return String(s).toLowerCase().replace(/[ʼ’`]/g, "'").replace(/ё/g, 'е'); }
 
@@ -198,7 +205,7 @@ function screenName(msg) {
   });
   function doLogin() {
     go.disabled = true; go.textContent = 'Шукаємо…';
-    api({ action: 'login', name: chosen, key: store('santa_key_' + chosen) || '' }).then(function (r) {
+    api({ action: 'login', name: chosen, key: store('santa_key_' + chosen) || '', keys: allKeys() }).then(function (r) {
       if (r.status !== 'ok') { go.disabled = false; go.textContent = 'Далі'; errSlot.innerHTML = ''; errSlot.appendChild(errBox(r.message)); return; }
       store('santa_name', chosen); store('santa_key_' + chosen, r.key); screenReveal(r);
     });
@@ -416,7 +423,7 @@ function start() {
           api({ action: 'joinStatus', name: saved, key: savedKey }).then(function (r) { if (r.confirmed) screenJoined(saved, savedKey); else screenJoin(r.status === 'ok' ? null : r.message); });
         } else screenJoin();
       } else if (saved && NAMES.indexOf(saved) !== -1) {
-        api({ action: 'login', name: saved, key: store('santa_key_' + saved) || '' }).then(function (r) { if (r.status === 'ok') screenReveal(r); else screenName(r.message); });
+        api({ action: 'login', name: saved, key: store('santa_key_' + saved) || '', keys: allKeys() }).then(function (r) { if (r.status === 'ok') screenReveal(r); else screenName(r.message); });
       } else screenName();
     }
   });

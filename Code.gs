@@ -258,6 +258,20 @@ function factsOf_(row) {
   return [0, 1, 2, 3, 4].map(function (k) { return String(row[COL_.FACTS + k] || ''); });
 }
 
+// Який із ключів, надісланих пристроєм (d.key і d.keys — усі ключі з браузера), дає право на цей рядок.
+// Дійсні: ключ із «Пари» та ключ, з яким людина підтверджувала участь («Участь»). Другий потрібен, щоб
+// очищення ключа в «Парах» не закривало вхід пристрою, що реєструвався; а перейменування учасника
+// (ключ у браузері зберігається під старим ім'ям) — не ламало вхід. Повертає '' якщо жоден не підходить.
+function deviceKey_(row, d) {
+  var given = [d.key].concat(d.keys || []).map(function (k) { return String(k || ''); });
+  var key = String(row[COL_.KEY] || '');
+  var jf = findJoin_(row[COL_.GIVER]);
+  var regKey = jf ? String(jf.row[2] || '') : '';
+  if (key && given.indexOf(key) !== -1) return key;
+  if (regKey && given.indexOf(regKey) !== -1) return regKey;
+  return '';
+}
+
 // Санта входить під своїм ПІБ → дізнається, кому дарує (повторний вхід показує того ж).
 function login_(d) {
   var f = findByGiver_(d.name);
@@ -265,11 +279,12 @@ function login_(d) {
   var row = f.rows[f.idx];
   // Пускаємо лише пристрій, з якого підтверджено участь.
   // Звільнити ім'я (інший телефон): очистити клітинку «Ключ пристрою» в аркуші «Пари».
-  var key = String(row[COL_.KEY] || '');
-  if (key) {
-    if (String(d.key || '') !== key) return { status: 'error', code: 'claimed', message: 'Увійти під цим ім\'ям можна лише з пристрою, з якого підтверджено участь. Якщо це ви — зверніться до адміністратора.' };
-  } else {
+  var key = deviceKey_(row, d);
+  if (!key) {
+    if (row[COL_.KEY]) return { status: 'error', code: 'claimed', message: 'Увійти під цим ім\'ям можна лише з пристрою, з якого підтверджено участь. Якщо це ви — зверніться до адміністратора.' };
     key = newToken_() + newToken_();
+  }
+  if (String(row[COL_.KEY] || '') !== key && !row[COL_.KEY]) {
     f.sh.getRange(f.idx + 1, COL_.KEY + 1).setValue(key);
     f.sh.getRange(f.idx + 1, COL_.LOGINAT + 1).setValue(new Date());
   }
@@ -290,7 +305,7 @@ function saveFacts_(d) {
   var f = findByGiver_(d.name);
   if (!f) return { status: 'error', message: 'Учасника не знайдено' };
   var row = f.rows[f.idx];
-  if (!row[COL_.KEY] || String(d.key || '') !== String(row[COL_.KEY])) return { status: 'error', message: 'Немає доступу: це ім\'я закріплене за іншим пристроєм.' };
+  if (!deviceKey_(row, d)) return { status: 'error', message: 'Немає доступу: це ім\'я закріплене за іншим пристроєм.' };
   if (Number(row[COL_.ATTEMPTS]) > 0) return { status: 'error', message: 'Одержувач уже почав відгадувати — змінити факти не можна.' };
   var facts = (d.facts || []).map(function (s) { return String(s || '').replace(/\s+/g, ' ').trim(); });
   if (facts.length !== 5 || facts.some(function (s) { return !s; })) return { status: 'error', message: 'Потрібно заповнити всі 5 фактів' };
